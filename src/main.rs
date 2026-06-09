@@ -7,7 +7,7 @@
 use bsp::entry;
 use defmt::*;
 use defmt_rtt as _;
-use embedded_hal::digital::OutputPin;
+use embedded_hal::{delay::DelayNs, digital::OutputPin};
 use fugit::RateExtU32;
 use panic_probe as _;
 
@@ -112,7 +112,7 @@ pub mod mpu6886 {
         pub temperature: i16,
         pub gyro: RawVec3,
     }
-    #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+    #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default)]
     pub struct Vec3f {
         pub x: f32,
         pub y: f32,
@@ -321,11 +321,158 @@ pub mod mpu6886 {
     }
 }
 
+trait Imu6Axis {
+    type Error: core::fmt::Debug;
+    fn sample(&mut self) -> Result<(mpu6886::Vec3f, mpu6886::Vec3f), Self::Error>;
+}
+
+impl<Addr, I2C> Imu6Axis for mpu6886::Mpu6886<Addr, I2C>
+where
+    Addr: embedded_hal::i2c::AddressMode + Copy,
+    I2C: embedded_hal::i2c::I2c<Addr>,
+{
+    type Error = I2C::Error;
+
+    fn sample(&mut self) -> Result<(mpu6886::Vec3f, mpu6886::Vec3f), Self::Error> {
+        let s = self.read_sample()?;
+        Ok((s.accel_g, s.gyro_dps))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Attitude {
+    /// X軸回り [rad]
+    roll_rad: f32,
+    /// Y軸回り [rad]
+    pitch_rad: f32,
+    /// Z軸回り [rad]
+    ///
+    /// 6軸IMUだけでは絶対方位で補正できない。
+    yaw_rad: f32,
+}
+
+impl Attitude {
+    const DEG_TO_RAD: f32 = 0.017_453_292_52;
+    const RAD_TO_DEG: f32 = 57.295_779_51;
+}
+
+#[derive(Debug)]
+struct ComplementaryFilter {
+    attitude: Attitude,
+    gyro_bias: mpu6886::Vec3f,
+}
+
+impl ComplementaryFilter {
+    const TAU_S: f32 = 0.5;
+
+    const ACCEL_MIN_G: f32 = 0.75;
+    const ACCEL_MAX_G: f32 = 1.25;
+    pub fn new<D, Imu>(delay: &mut D, imu: &mut Imu) -> Result<Self, Imu::Error>
+    where
+        D: embedded_hal::delay::DelayNs,
+        Imu: Imu6Axis,
+    {
+        const NUM_SAMPLE: usize = 50;
+        const INTERVAL: u32 = 10;
+        let mut accel_sum = mpu6886::Vec3f::default();
+        let mut gyro_sum = mpu6886::Vec3f::default();
+        for _ in 0..NUM_SAMPLE {
+            let (accel, gyro) = imu.sample()?;
+            accel_sum.x += accel.x;
+            accel_sum.y += accel.y;
+            accel_sum.z += accel.z;
+            gyro_sum.x += gyro.x;
+            gyro_sum.y += gyro.y;
+            gyro_sum.z += gyro.z;
+            delay.delay_ms(INTERVAL);
+        }
+
+        let n = NUM_SAMPLE as f32;
+        let accel_avg = mpu6886::Vec3f {
+            x: accel_sum.x / n,
+            y: accel_sum.y / n,
+            z: accel_sum.z / n,
+        };
+        let gyro_bias = mpu6886::Vec3f {
+            x: gyro_sum.x / n,
+            y: gyro_sum.y / n,
+            z: gyro_sum.z / n,
+        };
+
+        let accel_roll_rad = libm::atan2f(accel_avg.y, accel_avg.z);
+        let sq = libm::sqrtf(accel_avg.y * accel_avg.y + accel_avg.z * accel_avg.z);
+        let accel_pitch_rad = libm::atan2f(-accel_avg.x, sq);
+
+        Ok(Self {
+            gyro_bias,
+            attitude: Attitude {
+                roll_rad: accel_roll_rad,
+                pitch_rad: accel_pitch_rad,
+                ..Default::default()
+            },
+        })
+    }
+
+    pub fn update(&mut self, dt_s: f32, sample: (mpu6886::Vec3f, mpu6886::Vec3f)) -> Attitude {
+        let (accel_g, gyro_dps) = sample;
+        let accel_roll_rad = libm::atan2f(accel_g.y, accel_g.z);
+        let sq = libm::sqrtf(accel_g.y * accel_g.y + accel_g.z * accel_g.z);
+        let accel_pitch_rad = libm::atan2f(-accel_g.x, sq);
+
+        let dt_s = if dt_s.is_finite() && dt_s.is_sign_positive() {
+            dt_s
+        } else {
+            0.0
+        };
+
+        // gyro[dps] -> angular velocity[rad/s]
+        let gyro_x_rad_s = (gyro_dps.x - self.gyro_bias.x) * Attitude::DEG_TO_RAD;
+        let gyro_y_rad_s = (gyro_dps.y - self.gyro_bias.y) * Attitude::DEG_TO_RAD;
+        let gyro_z_rad_s = (gyro_dps.z - self.gyro_bias.z) * Attitude::DEG_TO_RAD;
+
+        self.attitude.roll_rad += gyro_x_rad_s * dt_s;
+        self.attitude.pitch_rad += gyro_y_rad_s * dt_s;
+        self.attitude.yaw_rad += gyro_z_rad_s * dt_s;
+
+        let accel_norm_g =
+            libm::sqrtf(accel_g.x * accel_g.x + accel_g.y * accel_g.y + accel_g.z * accel_g.z);
+        if accel_norm_g >= Self::ACCEL_MIN_G && accel_norm_g <= Self::ACCEL_MAX_G {
+            let alpha = Self::TAU_S / (Self::TAU_S + dt_s);
+            self.attitude.roll_rad =
+                Self::blend_angle(self.attitude.roll_rad, accel_roll_rad, alpha);
+
+            self.attitude.pitch_rad =
+                Self::blend_angle(self.attitude.pitch_rad, accel_pitch_rad, alpha);
+            self.attitude.yaw_rad = Self::wrap_pi(self.attitude.yaw_rad);
+        }
+
+        self.attitude.clone()
+    }
+
+    const PI: f32 = 3.141_592_653_59;
+    const TAU: f32 = 6.283_185_307_18;
+
+    fn wrap_pi(mut angle: f32) -> f32 {
+        while angle > Self::PI {
+            angle -= Self::TAU;
+        }
+        while angle < -Self::PI {
+            angle += Self::TAU;
+        }
+        angle
+    }
+
+    fn blend_angle(current: f32, target: f32, alpha: f32) -> f32 {
+        let delta = Self::wrap_pi(target - current);
+        Self::wrap_pi(current + (1.0 - alpha) * delta)
+    }
+}
+
 #[entry]
 fn main() -> ! {
     info!("Program start");
     let mut pac = pac::Peripherals::take().unwrap();
-    let core = pac::CorePeripherals::take().unwrap();
+    let _core = pac::CorePeripherals::take().unwrap();
     let mut watchdog = Watchdog::new(pac.WATCHDOG);
     let sio = Sio::new(pac.SIO);
 
@@ -343,7 +490,7 @@ fn main() -> ! {
     .ok()
     .unwrap();
 
-    let mut delay = cortex_m::delay::Delay::new(core.SYST, clocks.system_clock.freq().to_Hz());
+    let mut timer = bsp::hal::timer::Timer::new(pac.TIMER, &mut pac.RESETS, &clocks);
 
     let pins = bsp::Pins::new(
         pac.IO_BANK0,
@@ -362,49 +509,33 @@ fn main() -> ! {
     );
 
     let mut mpu = mpu6886::Mpu6886::new(i2c, 0x68_u8);
-    struct DelayWrapper<'a>(&'a mut cortex_m::delay::Delay);
-    impl embedded_hal::delay::DelayNs for DelayWrapper<'_> {
-        fn delay_ns(&mut self, ns: u32) {
-            self.0.delay_us(ns / 1000);
-        }
-
-        fn delay_ms(&mut self, ms: u32) {
-            self.0.delay_ms(ms);
-        }
-    }
     info!("init mpu6886");
-    let mut wrapper = DelayWrapper(&mut delay);
-    if let Err(e) = mpu.init(&mut wrapper) {
+    if let Err(e) = mpu.init(&mut timer) {
         error!("mpu6886 initialization failed. {:?}", Debug2Format(&e));
     }
 
-    // This is the correct pin on the Raspberry Pico board. On other boards, even if they have an
-    // on-board LED, it might need to be changed.
-    //
-    // Notably, on the Pico W, the LED is not connected to any of the RP2040 GPIOs but to the cyw43 module instead.
-    // One way to do that is by using [embassy](https://github.com/embassy-rs/embassy/blob/main/examples/rp/src/bin/wifi_blinky.rs)
-    //
-    // If you have a Pico W and want to toggle a LED with a simple GPIO output pin, you can connect an external
-    // LED to one of the GPIO pins, and reference that pin here. Don't forget adding an appropriate resistor
-    // in series with the LED.
-    let mut led_pin = pins.led.into_push_pull_output();
-
+    let mut comp_filter = ComplementaryFilter::new(&mut timer, &mut mpu).unwrap();
+    let mut last_us = timer.get_counter().duration_since_epoch().ticks();
     loop {
-        match mpu.read_sample() {
+        let now_us = timer.get_counter().duration_since_epoch().ticks();
+        let dt_us = now_us.saturating_sub(last_us);
+        last_us = now_us;
+        let dt_s = dt_us as f32 * 1.0e-6;
+
+        match mpu.sample() {
             Ok(sample) => {
-                info!("mpu6886 raw value = {}", defmt::Debug2Format(&sample));
+                let attitude = comp_filter.update(dt_s, sample);
+                info!(
+                    "attitude rad: roll={=f32}, pitch={=f32}, yaw={=f32}, dt_us={=u64}",
+                    attitude.roll_rad, attitude.pitch_rad, attitude.yaw_rad, dt_us,
+                );
             }
             Err(err) => {
                 error!("mpu6886 read failed, ({})", defmt::Debug2Format(&err));
             }
         }
 
-        info!("on!");
-        led_pin.set_high().unwrap();
-        delay.delay_ms(500);
-        info!("off!");
-        led_pin.set_low().unwrap();
-        delay.delay_ms(500);
+        timer.delay_ms(10);
     }
 }
 
