@@ -4,12 +4,18 @@
 #![no_std]
 #![no_main]
 
+use core::f32;
+
 use bsp::entry;
 use defmt::*;
 use defmt_rtt as _;
-use embedded_hal::{delay::DelayNs, digital::OutputPin};
 use fugit::RateExtU32;
 use panic_probe as _;
+use usb_device::{class_prelude::*, prelude::*};
+use usbd_hid::{
+    descriptor::{generator_prelude::*, MouseReport},
+    hid_class::HIDClass,
+};
 
 // Provide an alias for our BSP so we can switch targets quickly.
 // Uncomment the BSP you included in Cargo.toml, the rest of the code does not need to change.
@@ -352,8 +358,7 @@ struct Attitude {
 }
 
 impl Attitude {
-    const DEG_TO_RAD: f32 = 0.017_453_292_52;
-    const RAD_TO_DEG: f32 = 57.295_779_51;
+    const DEG_TO_RAD: f32 = f32::consts::PI / 180.0;
 }
 
 #[derive(Debug)]
@@ -449,14 +454,13 @@ impl ComplementaryFilter {
         self.attitude.clone()
     }
 
-    const PI: f32 = 3.141_592_653_59;
-    const TAU: f32 = 6.283_185_307_18;
+    const TAU: f32 = core::f32::consts::PI * 2.0;
 
     fn wrap_pi(mut angle: f32) -> f32 {
-        while angle > Self::PI {
+        while angle > f32::consts::PI {
             angle -= Self::TAU;
         }
-        while angle < -Self::PI {
+        while angle < -f32::consts::PI {
             angle += Self::TAU;
         }
         angle
@@ -468,11 +472,13 @@ impl ComplementaryFilter {
     }
 }
 
+static mut USB_ALLOCATOR: Option<UsbBusAllocator<bsp::hal::usb::UsbBus>> = None;
+
 #[entry]
 fn main() -> ! {
     info!("Program start");
     let mut pac = pac::Peripherals::take().unwrap();
-    let _core = pac::CorePeripherals::take().unwrap();
+    let mut _core = pac::CorePeripherals::take().unwrap();
     let mut watchdog = Watchdog::new(pac.WATCHDOG);
     let sio = Sio::new(pac.SIO);
 
@@ -491,6 +497,26 @@ fn main() -> ! {
     .unwrap();
 
     let mut timer = bsp::hal::timer::Timer::new(pac.TIMER, &mut pac.RESETS, &clocks);
+
+    let usb_allocator = unsafe {
+        let bus = UsbBusAllocator::new(bsp::hal::usb::UsbBus::new(
+            pac.USBCTRL_REGS,
+            pac.USBCTRL_DPRAM,
+            clocks.usb_clock,
+            true,
+            &mut pac.RESETS,
+        ));
+        USB_ALLOCATOR = Some(bus);
+        USB_ALLOCATOR.as_ref().unwrap()
+    };
+    let mut hid_class = HIDClass::new(usb_allocator, MouseReport::desc(), 60);
+    let mut usb_bus = UsbDeviceBuilder::new(usb_allocator, UsbVidPid(0x16c0, 0x001))
+        .strings(&[StringDescriptors::default()
+            .manufacturer("tunamaguro")
+            .product("Gyro mouse")
+            .serial_number("TEST")])
+        .unwrap()
+        .build();
 
     let pins = bsp::Pins::new(
         pac.IO_BANK0,
@@ -517,25 +543,44 @@ fn main() -> ! {
     let mut comp_filter = ComplementaryFilter::new(&mut timer, &mut mpu).unwrap();
     let mut last_us = timer.get_counter().duration_since_epoch().ticks();
     loop {
+        usb_bus.poll(&mut [&mut hid_class]);
+
         let now_us = timer.get_counter().duration_since_epoch().ticks();
         let dt_us = now_us.saturating_sub(last_us);
-        last_us = now_us;
-        let dt_s = dt_us as f32 * 1.0e-6;
 
-        match mpu.sample() {
-            Ok(sample) => {
-                let attitude = comp_filter.update(dt_s, sample);
-                info!(
-                    "attitude rad: roll={=f32}, pitch={=f32}, yaw={=f32}, dt_us={=u64}",
-                    attitude.roll_rad, attitude.pitch_rad, attitude.yaw_rad, dt_us,
-                );
-            }
-            Err(err) => {
-                error!("mpu6886 read failed, ({})", defmt::Debug2Format(&err));
+        if dt_us > 10000 {
+            last_us = now_us;
+            let dt_s = dt_us as f32 * 1.0e-6;
+
+            match mpu.sample() {
+                Ok(sample) => {
+                    let attitude = comp_filter.update(dt_s, sample);
+                    info!(
+                        "attitude rad: roll={=f32}, pitch={=f32}, yaw={=f32}, dt_us={=u64}",
+                        attitude.roll_rad, attitude.pitch_rad, attitude.yaw_rad, dt_us,
+                    );
+
+                    const GAIN: f32 = 10.0;
+
+                    let report = MouseReport {
+                        buttons: 0,
+                        x: (attitude.pitch_rad * GAIN) as i8,
+                        y: (attitude.roll_rad * GAIN) as i8,
+                        wheel: 0,
+                        pan: 0,
+                    };
+                    let _res = hid_class.push_input(&report).inspect_err(|e| match e {
+                        UsbError::WouldBlock => {}
+                        e => {
+                            error!("hid push_input failed: {:?}", defmt::Debug2Format(&e));
+                        }
+                    });
+                }
+                Err(err) => {
+                    error!("mpu6886 read failed, ({})", defmt::Debug2Format(&err));
+                }
             }
         }
-
-        timer.delay_ms(10);
     }
 }
 
